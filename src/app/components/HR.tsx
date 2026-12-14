@@ -37,7 +37,7 @@ interface Employee {
   reporting_manager_id?: number; manager_name?: string;
   joining_date?: string; confirmation_date?: string;
   employment_status: EmpStatus; office_location?: string; work_email?: string;
-  employee_category?: string; basic_salary: number; salary_grade?: string;
+  employee_category?: string; project?: string; basic_salary: number; salary_grade?: string;
   payment_method?: string; bank_name?: string; bank_branch?: string;
   account_number?: string; routing_number?: string;
   mobile_wallet_number?: string; tax_id?: string;
@@ -48,9 +48,13 @@ interface EmpDoc { id: number; document_type: string; file_name: string; file_si
 interface PayrollItem { component_name: string; component_type: CompType; amount: number; }
 interface Payroll {
   id: number; employee_id: number; employee_name?: string; employee_code?: string;
-  department_name?: string; designation_title?: string;
+  department_name?: string; designation_title?: string; project?: string;
   payroll_month: string; basic_salary: number; total_allowance: number;
   total_deduction: number; net_salary: number; payment_status: PayStatus;
+  working_days?: number; overtime_days?: number; overtime_pay?: number;
+  extra_allowance?: number; advance_deduction?: number;
+  late_days?: number; late_fee?: number; absent_days?: number; absent_pay?: number;
+  brought_forward_due?: number; paid_amount?: number; total_payable?: number; due_amount?: number;
   payment_date?: string; payment_method?: string; payment_reference?: string;
   notes?: string; approved_by_name?: string; approved_at?: string;
   created_by_name?: string; items?: PayrollItem[];
@@ -126,6 +130,14 @@ function fmtMonth(m?: string) {
   return new Date(Number(y), Number(mo) - 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
 }
 function currentMonth() { return new Date().toISOString().slice(0, 7); }
+// Total calendar days in a YYYY-MM month — includes weekends/holidays, since
+// "Working Day" on the Salary Sheet means the full month, not a working-days-
+// only count.
+function daysInMonth(m: string): number {
+  const [y, mo] = m.split('-').map(Number);
+  if (!y || !mo) return 30;
+  return new Date(y, mo, 0).getDate();
+}
 function chunk<T>(arr: T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
@@ -166,9 +178,9 @@ function neutralizeUnsupportedColorsInClone(clonedDoc: Document) {
 }
 
 
-async function generatePagedPdfBase64(pageEls: HTMLElement[]): Promise<string | null> {
+async function generatePagedPdfBase64(pageEls: HTMLElement[], orientation: 'portrait' | 'landscape' = 'portrait'): Promise<string | null> {
   try {
-    const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+    const pdf = new jsPDF({ orientation, unit: 'mm', format: 'a4' });
     const pdfW = pdf.internal.pageSize.getWidth();
     const pdfH = pdf.internal.pageSize.getHeight();
 
@@ -378,6 +390,7 @@ function EmployeeFormModal({ editing, departments, designations, employees, onCl
     office_location: editing?.office_location ?? '',
     work_email: editing?.work_email ?? '',
     employee_category: editing?.employee_category ?? '',
+    project: editing?.project ?? '',
     basic_salary: editing?.basic_salary ? String(editing.basic_salary) : '',
     salary_grade: editing?.salary_grade ?? '',
     payment_method: editing?.payment_method ?? 'Bank',
@@ -582,7 +595,10 @@ function EmployeeFormModal({ editing, departments, designations, employees, onCl
                 <div><label className={lbl}>Office Location</label><input value={form.office_location} onChange={f('office_location')} className={inp} /></div>
                 <div><label className={lbl}>Work Email</label><input type="email" value={form.work_email} onChange={f('work_email')} className={inp} /></div>
               </div>
-              <div><label className={lbl}>Employee Category</label><input value={form.employee_category} onChange={f('employee_category')} className={inp} placeholder="e.g. Senior Staff" /></div>
+              <div className="grid grid-cols-2 gap-3">
+                <div><label className={lbl}>Employee Category</label><input value={form.employee_category} onChange={f('employee_category')} className={inp} placeholder="e.g. Senior Staff" /></div>
+                <div><label className={lbl}>Project</label><input value={form.project} onChange={f('project')} className={inp} placeholder="e.g. Pushpokoli School" /></div>
+              </div>
             </>
           )}
 
@@ -838,6 +854,7 @@ function EmployeeDetailModal({ empId, onClose, onEdit }: { empId: number; onClos
                 <Field label="Reporting Manager" value={emp.manager_name} />
                 <Field label="Office Location" value={emp.office_location} />
                 <Field label="Employee Category" value={emp.employee_category} />
+                <Field label="Project" value={emp.project} />
               </div>
             </div>
 
@@ -1485,9 +1502,22 @@ function PayrollTab() {
     catch (e: any) { alert(e.message); }
   };
 
-  const markPaid = async (id: number) => {
-    try { await hrFetch(`/payroll/${id}/pay`, { method: 'POST', body: JSON.stringify({ payment_date: new Date().toISOString().slice(0, 10) }) }); load(); }
-    catch (e: any) { alert(e.message); }
+  const markPaid = async (p: Payroll) => {
+    const totalPayable = (p.net_salary || 0) + (p.brought_forward_due || 0);
+    const input = prompt(
+      `Paid Amount (Total Payable: ${fmt(totalPayable)}${p.brought_forward_due ? `, includes ${fmt(p.brought_forward_due)} brought forward` : ''}):`,
+      String(totalPayable)
+    );
+    if (input === null) return;
+    const paidAmount = Number(input);
+    if (Number.isNaN(paidAmount) || paidAmount < 0) return alert('Enter a valid paid amount');
+    try {
+      await hrFetch(`/payroll/${p.id}/pay`, {
+        method: 'POST',
+        body: JSON.stringify({ payment_date: new Date().toISOString().slice(0, 10), paid_amount: paidAmount }),
+      });
+      load();
+    } catch (e: any) { alert(e.message); }
   };
 
   const deletePayroll = async (id: number) => {
@@ -1619,12 +1649,17 @@ function PayrollTab() {
                   <th className="px-4 py-3 text-right">Allowance</th>
                   <th className="px-4 py-3 text-right">Deduction</th>
                   <th className="px-4 py-3 text-right">Net</th>
+                  <th className="px-4 py-3 text-right">Paid</th>
+                  <th className="px-4 py-3 text-right">Due</th>
                   <th className="px-4 py-3 text-center">Status</th>
                   <th className="px-4 py-3 text-center">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {payrolls.map(p => (
+                {payrolls.map(p => {
+                  const totalPayable = (p.net_salary || 0) + (p.brought_forward_due || 0);
+                  const dueAmount = p.due_amount ?? Math.max(totalPayable - (p.paid_amount || 0), 0);
+                  return (
                   <tr key={p.id} className="hover:bg-gray-50">
                     <td className="px-4 py-3">
                       <p className="font-medium text-gray-900">{p.employee_name}</p>
@@ -1635,7 +1670,12 @@ function PayrollTab() {
                     <td className="px-4 py-3 text-right text-gray-700">{fmt(p.basic_salary)}</td>
                     <td className="px-4 py-3 text-right text-green-700">{fmt(p.total_allowance)}</td>
                     <td className="px-4 py-3 text-right text-red-600">{fmt(p.total_deduction)}</td>
-                    <td className="px-4 py-3 text-right font-bold text-gray-900">{fmt(p.net_salary)}</td>
+                    <td className="px-4 py-3 text-right font-bold text-gray-900">
+                      {fmt(p.net_salary)}
+                      {!!p.brought_forward_due && <div className="text-[10px] font-normal text-amber-600">+{fmt(p.brought_forward_due)} b/f</div>}
+                    </td>
+                    <td className="px-4 py-3 text-right text-gray-700">{p.payment_status === 'Paid' || p.paid_amount ? fmt(p.paid_amount || 0) : '—'}</td>
+                    <td className={`px-4 py-3 text-right font-medium ${dueAmount > 0 ? 'text-red-600' : 'text-gray-400'}`}>{fmt(dueAmount)}</td>
                     <td className="px-4 py-3 text-center">
                       <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${PAY_STATUS_COLORS[p.payment_status]}`}>{p.payment_status}</span>
                     </td>
@@ -1646,7 +1686,7 @@ function PayrollTab() {
                           <button onClick={() => approve(p.id)} title="Approve" className="p-1.5 text-gray-400 hover:text-amber-600"><CheckCircle2 size={14} /></button>
                         )}
                         {p.payment_status === 'Approved' && (
-                          <button onClick={() => markPaid(p.id)} title="Mark Paid" className="p-1.5 text-gray-400 hover:text-green-600"><Banknote size={14} /></button>
+                          <button onClick={() => markPaid(p)} title="Mark Paid" className="p-1.5 text-gray-400 hover:text-green-600"><Banknote size={14} /></button>
                         )}
                         {p.payment_status === 'Draft' && (
                           <button onClick={() => deletePayroll(p.id)} title="Delete" className="p-1.5 text-gray-400 hover:text-red-500"><Trash2 size={14} /></button>
@@ -1654,9 +1694,10 @@ function PayrollTab() {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
                 {payrolls.length === 0 && (
-                  <tr><td colSpan={9} className="text-center py-10 text-gray-400">No payroll records for this period</td></tr>
+                  <tr><td colSpan={11} className="text-center py-10 text-gray-400">No payroll records for this period</td></tr>
                 )}
               </tbody>
               {payrolls.length > 0 && (
@@ -1667,6 +1708,8 @@ function PayrollTab() {
                     <td className="px-4 py-3 text-right text-green-700">{fmt(payrolls.reduce((s, p) => s + p.total_allowance, 0))}</td>
                     <td className="px-4 py-3 text-right text-red-600">{fmt(payrolls.reduce((s, p) => s + p.total_deduction, 0))}</td>
                     <td className="px-4 py-3 text-right text-gray-900">{fmt(totalNet)}</td>
+                    <td className="px-4 py-3 text-right text-gray-700">{fmt(payrolls.reduce((s, p) => s + (p.paid_amount || 0), 0))}</td>
+                    <td className="px-4 py-3 text-right text-red-600">{fmt(payrolls.reduce((s, p) => s + (p.due_amount ?? Math.max((p.net_salary || 0) + (p.brought_forward_due || 0) - (p.paid_amount || 0), 0)), 0))}</td>
                     <td colSpan={2} />
                   </tr>
                 </tfoot>
@@ -1720,6 +1763,10 @@ function PayrollCreateModal({ employees, components, defaultMonth, onClose, onSa
   const [month, setMonth] = useState(defaultMonth);
   const [notes, setNotes] = useState('');
   const [items, setItems] = useState<PayrollItem[]>([]);
+  const [breakdown, setBreakdown] = useState(() => ({
+    working_days: String(daysInMonth(defaultMonth)), overtime_days: '', overtime_pay: '', extra_allowance: '',
+    advance_deduction: '', late_days: '', late_fee: '', absent_days: '', absent_pay: '',
+  }));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const titleId = useId();
@@ -1732,14 +1779,58 @@ function PayrollCreateModal({ employees, components, defaultMonth, onClose, onSa
     }
   }, [empId]);
 
+  // Working Day = every calendar day of the month (weekends and holidays
+  // included), not a working-days-only count — re-preset whenever the
+  // payroll month changes.
+  useEffect(() => {
+    setBreakdown(p => ({ ...p, working_days: String(daysInMonth(month)) }));
+  }, [month]);
+
   const addItem = () => setItems(prev => [...prev, { component_name: '', component_type: 'Earning', amount: 0 }]);
   const removeItem = (i: number) => setItems(prev => prev.filter((_, idx) => idx !== i));
   const updateItem = (i: number, field: keyof PayrollItem, value: string | number) =>
     setItems(prev => prev.map((item, idx) => idx === i ? { ...item, [field]: value } : item));
+  const bd = (field: keyof typeof breakdown) => (e: React.ChangeEvent<HTMLInputElement>) =>
+    setBreakdown(p => ({ ...p, [field]: e.target.value }));
+
+  const basicSalaryAmount = items.find(i => i.component_name === 'Basic Salary')?.amount ?? selectedEmp?.basic_salary ?? 0;
+  const workingDaysNum = Number(breakdown.working_days) || 0;
+  // Per-day rate drives Over Time Pay, Late Fee, and Absent Pay below —
+  // Over Time is entered as whole days now, same as Late Day/Absent Day.
+  const perDayRate = workingDaysNum > 0 ? Number(basicSalaryAmount) / workingDaysNum : 0;
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+
+  // Auto-fill but editable: these recompute from the per-day rate whenever
+  // their driving input (days or the rate itself) changes, but the
+  // resulting field is a normal input — staff can still type over it for a
+  // one-off correction right before saving.
+  useEffect(() => {
+    setBreakdown(p => ({ ...p, overtime_pay: p.overtime_days ? String(round2(Number(p.overtime_days) * perDayRate)) : p.overtime_pay }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [breakdown.overtime_days, perDayRate]);
+
+  useEffect(() => {
+    // Every 3 late days deducts 1 day's salary.
+    setBreakdown(p => ({ ...p, late_fee: p.late_days ? String(round2(Math.floor(Number(p.late_days) / 3) * perDayRate)) : p.late_fee }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [breakdown.late_days, perDayRate]);
+
+  useEffect(() => {
+    setBreakdown(p => ({ ...p, absent_pay: p.absent_days ? String(round2(Number(p.absent_days) * perDayRate)) : p.absent_pay }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [breakdown.absent_days, perDayRate]);
 
   const totalEarnings = items.filter(i => i.component_type === 'Earning').reduce((s, i) => s + Number(i.amount), 0);
   const totalDeductions = items.filter(i => i.component_type === 'Deduction').reduce((s, i) => s + Number(i.amount), 0);
-  const netSalary = totalEarnings - totalDeductions;
+  // Matches the Salary Sheet formula: earnings + overtime pay + coaching
+  // salary − item deductions − advance/late/absent deductions.
+  const netSalary = totalEarnings
+    + (Number(breakdown.overtime_pay) || 0)
+    + (Number(breakdown.extra_allowance) || 0)
+    - totalDeductions
+    - (Number(breakdown.advance_deduction) || 0)
+    - (Number(breakdown.late_fee) || 0)
+    - (Number(breakdown.absent_pay) || 0);
 
   const save = async () => {
     setError('');
@@ -1749,7 +1840,18 @@ function PayrollCreateModal({ employees, components, defaultMonth, onClose, onSa
     try {
       await hrFetch('/payroll/', {
         method: 'POST',
-        body: JSON.stringify({ employee_id: Number(empId), payroll_month: month, items, notes }),
+        body: JSON.stringify({
+          employee_id: Number(empId), payroll_month: month, items, notes,
+          working_days: Number(breakdown.working_days) || 0,
+          overtime_days: Number(breakdown.overtime_days) || 0,
+          overtime_pay: Number(breakdown.overtime_pay) || 0,
+          extra_allowance: Number(breakdown.extra_allowance) || 0,
+          advance_deduction: Number(breakdown.advance_deduction) || 0,
+          late_days: Number(breakdown.late_days) || 0,
+          late_fee: Number(breakdown.late_fee) || 0,
+          absent_days: Number(breakdown.absent_days) || 0,
+          absent_pay: Number(breakdown.absent_pay) || 0,
+        }),
       });
       onSaved(); onClose();
     } catch (e: any) { setError(e.message); }
@@ -1816,6 +1918,34 @@ function PayrollCreateModal({ employees, components, defaultMonth, onClose, onSa
                   </button>
                 </div>
               ))}
+            </div>
+          </div>
+
+          {/* Salary Sheet breakdown. Working Day auto-presets to the full
+              calendar month (weekends/holidays included) and re-presets
+              whenever the month changes. Over Time, Late, and Absent are all
+              whole-day counts; Over Time Pay, Late Fee, and Absent Pay
+              auto-calculate from the per-day rate (Basic ÷ Working Day) as
+              their driving day-count is typed, but every field here stays a
+              normal input — type over any of them for a one-off
+              correction. */}
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-xs font-medium text-gray-600 block">Salary Sheet Breakdown</label>
+              {workingDaysNum > 0 && (
+                <span className="text-[11px] text-gray-400">Per day rate: {fmt(perDayRate)}</span>
+              )}
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <div><label className="text-[11px] text-gray-500">Working Day (month)</label><input type="number" min="0" value={breakdown.working_days} onChange={bd('working_days')} className="w-full px-2 py-1.5 border border-gray-300 rounded text-sm" /></div>
+              <div><label className="text-[11px] text-gray-500">Over Time (days)</label><input type="number" min="0" value={breakdown.overtime_days} onChange={bd('overtime_days')} className="w-full px-2 py-1.5 border border-gray-300 rounded text-sm" /></div>
+              <div><label className="text-[11px] text-gray-500">Over Time Pay (auto)</label><input type="number" min="0" value={breakdown.overtime_pay} onChange={bd('overtime_pay')} className="w-full px-2 py-1.5 border border-gray-300 rounded text-sm" /></div>
+              <div><label className="text-[11px] text-gray-500">Extra Allowance</label><input type="number" min="0" value={breakdown.extra_allowance} onChange={bd('extra_allowance')} className="w-full px-2 py-1.5 border border-gray-300 rounded text-sm" /></div>
+              <div><label className="text-[11px] text-gray-500">Advance Deduction</label><input type="number" min="0" value={breakdown.advance_deduction} onChange={bd('advance_deduction')} className="w-full px-2 py-1.5 border border-gray-300 rounded text-sm" /></div>
+              <div><label className="text-[11px] text-gray-500">Late Day</label><input type="number" min="0" value={breakdown.late_days} onChange={bd('late_days')} className="w-full px-2 py-1.5 border border-gray-300 rounded text-sm" /></div>
+              <div><label className="text-[11px] text-gray-500">Late Fee (every 3 days = 1 day)</label><input type="number" min="0" value={breakdown.late_fee} onChange={bd('late_fee')} className="w-full px-2 py-1.5 border border-gray-300 rounded text-sm" /></div>
+              <div><label className="text-[11px] text-gray-500">Absent Day</label><input type="number" min="0" value={breakdown.absent_days} onChange={bd('absent_days')} className="w-full px-2 py-1.5 border border-gray-300 rounded text-sm" /></div>
+              <div><label className="text-[11px] text-gray-500">Absent Pay (auto)</label><input type="number" min="0" value={breakdown.absent_pay} onChange={bd('absent_pay')} className="w-full px-2 py-1.5 border border-gray-300 rounded text-sm" /></div>
             </div>
           </div>
 
@@ -2085,6 +2215,7 @@ function ReportsTab() {
   const [departments, setDepartments] = useState<Department[]>([]);
   const [deptFilter, setDeptFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [projectFilter, setProjectFilter] = useState('');
   const [monthFilter, setMonthFilter] = useState(currentMonth());
   const [payStatusFilter, setPayStatusFilter] = useState('');
   const [data, setData] = useState<any[]>([]);
@@ -2123,6 +2254,7 @@ function ReportsTab() {
         const qs = new URLSearchParams();
         if (monthFilter) qs.set('payroll_month', monthFilter);
         if (deptFilter) qs.set('department_id', deptFilter);
+        if (projectFilter) qs.set('project', projectFilter);
         const r = await hrFetch<{ data: any[] }>(`/payroll/reports/salary-register?${qs}`);
         setData(r.data);
       }
@@ -2153,7 +2285,7 @@ function ReportsTab() {
     if (!pages.length) return;
     setGeneratingPdf(true);
     try {
-      const base64 = await generatePagedPdfBase64(pages);
+      const base64 = await generatePagedPdfBase64(pages, 'landscape');
       if (!base64) { alert('Failed to generate PDF.'); return; }
 
       const totalNet = data.reduce((s: number, p: any) => s + Number(p.net_salary), 0);
@@ -2210,6 +2342,13 @@ function ReportsTab() {
             <div>
               <label className="text-xs font-medium text-gray-600">Month</label>
               <input type="month" value={monthFilter} onChange={e => setMonthFilter(e.target.value)}
+                className="mt-1 block px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#14856E]" />
+            </div>
+          )}
+          {activeReport === 'salary-register' && (
+            <div>
+              <label className="text-xs font-medium text-gray-600">Project</label>
+              <input value={projectFilter} onChange={e => setProjectFilter(e.target.value)} placeholder="e.g. Pushpokoli School"
                 className="mt-1 block px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#14856E]" />
             </div>
           )}
@@ -2306,14 +2445,14 @@ function ReportsTab() {
         <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
           {activeReport === 'salary-register' && (
             <div className="p-4 pb-0">
-              <Letterhead />
-              <div className="text-center mb-4">
-                <h2 className="text-base font-bold text-gray-800">Monthly Salary Report</h2>
-                <p className="text-sm text-gray-600">
-                  {fmtMonth(monthFilter)}{deptFilter ? ` — ${departments.find(d => String(d.id) === deptFilter)?.name || ''}` : ''}
-                </p>
-                <p className="text-xs text-gray-400 mt-1">Generated {fmtDate(new Date().toISOString())}</p>
+              <div className="text-center mb-2">
+                <h2 className="text-lg font-bold text-gray-800">Salary Sheet of Sombhabona</h2>
+                <p className="text-sm text-gray-700">Project Name: {projectFilter || 'All Projects'}</p>
+                <p className="text-sm text-gray-700">Month: {fmtMonth(monthFilter)}</p>
               </div>
+              <p className="text-center text-xs text-gray-500 border-t border-gray-200 pt-2 mb-4">
+                House-40, Road-33, Block-E, Pallabi, Mirpur-12, Dhaka-1216, Email: sombhabonaihub@gmail.com, Mob: 01737243447, 01883742038
+              </p>
             </div>
           )}
           <div className="px-4 py-3 border-b border-gray-200 text-sm font-semibold text-gray-700">
@@ -2353,40 +2492,62 @@ function ReportsTab() {
               <table className="w-full text-sm">
                 <thead className="bg-gray-50 text-xs text-gray-500 uppercase">
                   <tr>
-                    <th className="px-4 py-3 text-left">Code</th>
-                    <th className="px-4 py-3 text-left">Employee</th>
-                    <th className="px-4 py-3 text-left">Department</th>
-                    <th className="px-4 py-3 text-left">Month</th>
-                    <th className="px-4 py-3 text-right">Basic</th>
-                    <th className="px-4 py-3 text-right">Allowance</th>
-                    <th className="px-4 py-3 text-right">Deduction</th>
-                    <th className="px-4 py-3 text-right">Net</th>
-                    <th className="px-4 py-3 text-center">Status</th>
+                    <th className="px-3 py-3 text-left">ID</th>
+                    <th className="px-3 py-3 text-left">Name</th>
+                    <th className="px-3 py-3 text-left">Position</th>
+                    <th className="px-3 py-3 text-left">Project</th>
+                    <th className="px-3 py-3 text-left">Salary Month</th>
+                    <th className="px-3 py-3 text-right">Basic Salary</th>
+                    <th className="px-3 py-3 text-right">Working Day</th>
+                    <th className="px-3 py-3 text-right">Over Time</th>
+                    <th className="px-3 py-3 text-right">Over Time Pay</th>
+                    <th className="px-3 py-3 text-right">Extra Allowance</th>
+                    <th className="px-3 py-3 text-right">Allowance</th>
+                    <th className="px-3 py-3 text-right">Advance deduction</th>
+                    <th className="px-3 py-3 text-right">Late Day</th>
+                    <th className="px-3 py-3 text-right">Late Fee</th>
+                    <th className="px-3 py-3 text-right">Absent Day</th>
+                    <th className="px-3 py-3 text-right">Absent Pay</th>
+                    <th className="px-3 py-3 text-right">Net Payment</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {data.map((p: any, i: number) => (
                     <tr key={i}>
-                      <td className="px-4 py-2.5 font-mono text-xs text-gray-500">{p.employee_code}</td>
-                      <td className="px-4 py-2.5 font-medium text-gray-900">{p.employee_name}</td>
-                      <td className="px-4 py-2.5 text-gray-600">{p.department_name || '—'}</td>
-                      <td className="px-4 py-2.5 text-gray-600">{fmtMonth(p.payroll_month)}</td>
-                      <td className="px-4 py-2.5 text-right">{fmt(p.basic_salary)}</td>
-                      <td className="px-4 py-2.5 text-right text-green-700">{fmt(p.total_allowance)}</td>
-                      <td className="px-4 py-2.5 text-right text-red-600">{fmt(p.total_deduction)}</td>
-                      <td className="px-4 py-2.5 text-right font-bold">{fmt(p.net_salary)}</td>
-                      <td className="px-4 py-2.5 text-center"><span className={`text-xs px-2 py-0.5 rounded-full ${PAY_STATUS_COLORS[p.payment_status as PayStatus]}`}>{p.payment_status}</span></td>
+                      <td className="px-3 py-2.5 font-mono text-xs text-gray-500">{p.employee_code}</td>
+                      <td className="px-3 py-2.5 font-medium text-gray-900">{p.employee_name}</td>
+                      <td className="px-3 py-2.5 text-gray-600">{p.designation_title || '—'}</td>
+                      <td className="px-3 py-2.5 text-gray-600">{p.project || '—'}</td>
+                      <td className="px-3 py-2.5 text-gray-600">{fmtMonth(p.payroll_month)}</td>
+                      <td className="px-3 py-2.5 text-right">{fmt(p.basic_salary)}</td>
+                      <td className="px-3 py-2.5 text-right">{p.working_days ?? 0}</td>
+                      <td className="px-3 py-2.5 text-right">{p.overtime_days ?? 0}</td>
+                      <td className="px-3 py-2.5 text-right">{fmt(p.overtime_pay)}</td>
+                      <td className="px-3 py-2.5 text-right">{fmt(p.extra_allowance)}</td>
+                      <td className="px-3 py-2.5 text-right text-green-700">{fmt(p.total_allowance)}</td>
+                      <td className="px-3 py-2.5 text-right text-red-600">{fmt(p.advance_deduction)}</td>
+                      <td className="px-3 py-2.5 text-right">{p.late_days ?? 0}</td>
+                      <td className="px-3 py-2.5 text-right text-red-600">{fmt(p.late_fee)}</td>
+                      <td className="px-3 py-2.5 text-right">{p.absent_days ?? 0}</td>
+                      <td className="px-3 py-2.5 text-right text-red-600">{fmt(p.absent_pay)}</td>
+                      <td className="px-3 py-2.5 text-right font-bold">{fmt(p.net_salary)}</td>
                     </tr>
                   ))}
                 </tbody>
                 <tfoot className="bg-gray-50 font-semibold text-sm">
                   <tr>
-                    <td colSpan={4} className="px-4 py-3">Total ({data.length})</td>
-                    <td className="px-4 py-3 text-right">{fmt(data.reduce((s: number, p: any) => s + Number(p.basic_salary), 0))}</td>
-                    <td className="px-4 py-3 text-right text-green-700">{fmt(data.reduce((s: number, p: any) => s + Number(p.total_allowance), 0))}</td>
-                    <td className="px-4 py-3 text-right text-red-600">{fmt(data.reduce((s: number, p: any) => s + Number(p.total_deduction), 0))}</td>
-                    <td className="px-4 py-3 text-right">{fmt(data.reduce((s: number, p: any) => s + Number(p.net_salary), 0))}</td>
+                    <td colSpan={5} className="px-3 py-3">Total ({data.length})</td>
+                    <td className="px-3 py-3 text-right">{fmt(data.reduce((s: number, p: any) => s + Number(p.basic_salary), 0))}</td>
+                    <td colSpan={2} />
+                    <td className="px-3 py-3 text-right">{fmt(data.reduce((s: number, p: any) => s + Number(p.overtime_pay), 0))}</td>
+                    <td className="px-3 py-3 text-right">{fmt(data.reduce((s: number, p: any) => s + Number(p.extra_allowance), 0))}</td>
+                    <td className="px-3 py-3 text-right text-green-700">{fmt(data.reduce((s: number, p: any) => s + Number(p.total_allowance), 0))}</td>
+                    <td className="px-3 py-3 text-right text-red-600">{fmt(data.reduce((s: number, p: any) => s + Number(p.advance_deduction), 0))}</td>
                     <td />
+                    <td className="px-3 py-3 text-right text-red-600">{fmt(data.reduce((s: number, p: any) => s + Number(p.late_fee), 0))}</td>
+                    <td />
+                    <td className="px-3 py-3 text-right text-red-600">{fmt(data.reduce((s: number, p: any) => s + Number(p.absent_pay), 0))}</td>
+                    <td className="px-3 py-3 text-right">{fmt(data.reduce((s: number, p: any) => s + Number(p.net_salary), 0))}</td>
                   </tr>
                 </tfoot>
               </table>
@@ -2414,12 +2575,15 @@ function ReportsTab() {
           the bulk payslip PDF. Totals and the Accountant signature only appear
           on the last page. */}
       {activeReport === 'salary-register' && data.length > 0 && (() => {
-        const ROWS_PER_PAGE = 18;
+        const ROWS_PER_PAGE = 20;
         const reportPages: any[][] = [];
         for (let i = 0; i < data.length; i += ROWS_PER_PAGE) reportPages.push(data.slice(i, i + ROWS_PER_PAGE));
 
         const thCell = (align: 'left' | 'right' | 'center', text: string) => (
-          <th style={{ padding: '6px 8px', textAlign: align, fontSize: '10px', color: '#6b7280', textTransform: 'uppercase' }}>{text}</th>
+          <th style={{ padding: '5px 4px', textAlign: align, fontSize: '8px', color: '#6b7280', textTransform: 'uppercase', whiteSpace: 'nowrap' }}>{text}</th>
+        );
+        const tdNum = (v: any, color?: string) => (
+          <td style={{ padding: '4px', textAlign: 'right' as const, fontSize: '9px', color: color || '#111' }}>{fmt(v)}</td>
         );
 
         return (
@@ -2430,57 +2594,79 @@ function ReportsTab() {
               return (
                 <div key={pageIdx} ref={el => { pageRefs.current[pageIdx] = el; }}
                   style={{
-                    position: 'relative', boxSizing: 'border-box', width: '210mm', minHeight: '297mm',
-                    padding: '15mm 12mm', fontFamily: 'Arial, sans-serif', color: '#111', background: '#ffffff',
+                    position: 'relative', boxSizing: 'border-box', width: '297mm', minHeight: '210mm',
+                    padding: '10mm 10mm', fontFamily: 'Arial, sans-serif', color: '#111', background: '#ffffff',
                   }}>
                   {isFirst && (
-                    <>
-                      <Letterhead />
-                      <div style={{ textAlign: 'center', marginBottom: '16px' }}>
-                        <h2 style={{ fontSize: '15px', fontWeight: 'bold', color: '#1f2937', margin: 0 }}>Monthly Salary Report</h2>
-                        <p style={{ fontSize: '13px', color: '#4b5563', margin: '2px 0 0' }}>
-                          {fmtMonth(monthFilter)}{deptFilter ? ` — ${departments.find(d => String(d.id) === deptFilter)?.name || ''}` : ''}
-                        </p>
-                        <p style={{ fontSize: '11px', color: '#9ca3af', marginTop: '4px' }}>Generated {fmtDate(new Date().toISOString())}</p>
-                      </div>
-                    </>
+                    <div style={{ textAlign: 'center', marginBottom: '10px' }}>
+                      <h2 style={{ fontSize: '16px', fontWeight: 'bold', color: '#1f2937', margin: 0 }}>Salary Sheet of Sombhabona</h2>
+                      <p style={{ fontSize: '12px', color: '#374151', margin: '2px 0 0' }}>Project Name: {projectFilter || 'All Projects'}</p>
+                      <p style={{ fontSize: '12px', color: '#374151', margin: '1px 0 0' }}>Month: {fmtMonth(monthFilter)}</p>
+                      <p style={{ fontSize: '10px', color: '#6b7280', marginTop: '6px', borderTop: '1px solid #e5e7eb', paddingTop: '6px' }}>
+                        House-40, Road-33, Block-E, Pallabi, Mirpur-12, Dhaka-1216, Email: sombhabonaihub@gmail.com, Mob: 01737243447, 01883742038
+                      </p>
+                    </div>
                   )}
-                  <table style={{ width: '100%', fontSize: '12px', borderCollapse: 'collapse' }}>
+                  <table style={{ width: '100%', fontSize: '9px', borderCollapse: 'collapse' }}>
                     <thead>
-                      <tr style={{ background: '#f9fafb' }}>
-                        {thCell('left', 'Code')}
-                        {thCell('left', 'Employee')}
-                        {thCell('left', 'Department')}
-                        {thCell('right', 'Basic')}
+                      <tr style={{ background: '#fde4bf' }}>
+                        {thCell('left', 'ID')}
+                        {thCell('left', 'Name')}
+                        {thCell('left', 'Position')}
+                        {thCell('left', 'Project')}
+                        {thCell('left', 'Salary Month')}
+                        {thCell('right', 'Basic Salary')}
+                        {thCell('right', 'Working Day')}
+                        {thCell('right', 'Over Time')}
+                        {thCell('right', 'Over Time Pay')}
+                        {thCell('right', 'Extra Allowance')}
                         {thCell('right', 'Allowance')}
-                        {thCell('right', 'Deduction')}
-                        {thCell('right', 'Net')}
-                        {thCell('center', 'Status')}
+                        {thCell('right', 'Advance deduction')}
+                        {thCell('right', 'Late Day')}
+                        {thCell('right', 'Late Fee')}
+                        {thCell('right', 'Absent Day')}
+                        {thCell('right', 'Absent Pay')}
+                        {thCell('right', 'Net Payment')}
                       </tr>
                     </thead>
                     <tbody>
                       {pageRows.map((p: any, i: number) => (
                         <tr key={i} style={{ borderTop: '1px solid #f3f4f6' }}>
-                          <td style={{ padding: '5px 8px', fontFamily: 'monospace', fontSize: '11px', color: '#6b7280' }}>{p.employee_code}</td>
-                          <td style={{ padding: '5px 8px', fontWeight: 500, color: '#111827' }}>{p.employee_name}</td>
-                          <td style={{ padding: '5px 8px', color: '#4b5563' }}>{p.department_name || '—'}</td>
-                          <td style={{ padding: '5px 8px', textAlign: 'right' }}>{fmt(p.basic_salary)}</td>
-                          <td style={{ padding: '5px 8px', textAlign: 'right', color: '#15803d' }}>{fmt(p.total_allowance)}</td>
-                          <td style={{ padding: '5px 8px', textAlign: 'right', color: '#dc2626' }}>{fmt(p.total_deduction)}</td>
-                          <td style={{ padding: '5px 8px', textAlign: 'right', fontWeight: 'bold' }}>{fmt(p.net_salary)}</td>
-                          <td style={{ padding: '5px 8px', textAlign: 'center', fontSize: '10px' }}>{p.payment_status}</td>
+                          <td style={{ padding: '4px', fontFamily: 'monospace', fontSize: '8px', color: '#6b7280' }}>{p.employee_code}</td>
+                          <td style={{ padding: '4px', fontWeight: 500, color: '#111827', fontSize: '9px' }}>{p.employee_name}</td>
+                          <td style={{ padding: '4px', color: '#4b5563', fontSize: '9px' }}>{p.designation_title || '—'}</td>
+                          <td style={{ padding: '4px', color: '#4b5563', fontSize: '9px' }}>{p.project || '—'}</td>
+                          <td style={{ padding: '4px', color: '#4b5563', fontSize: '9px' }}>{fmtMonth(p.payroll_month)}</td>
+                          {tdNum(p.basic_salary)}
+                          <td style={{ padding: '4px', textAlign: 'right', fontSize: '9px' }}>{p.working_days ?? 0}</td>
+                          <td style={{ padding: '4px', textAlign: 'right', fontSize: '9px' }}>{p.overtime_days ?? 0}</td>
+                          {tdNum(p.overtime_pay)}
+                          {tdNum(p.extra_allowance)}
+                          {tdNum(p.total_allowance, '#15803d')}
+                          {tdNum(p.advance_deduction, '#dc2626')}
+                          <td style={{ padding: '4px', textAlign: 'right', fontSize: '9px' }}>{p.late_days ?? 0}</td>
+                          {tdNum(p.late_fee, '#dc2626')}
+                          <td style={{ padding: '4px', textAlign: 'right', fontSize: '9px' }}>{p.absent_days ?? 0}</td>
+                          {tdNum(p.absent_pay, '#dc2626')}
+                          <td style={{ padding: '4px', textAlign: 'right', fontWeight: 'bold', fontSize: '9px' }}>{fmt(p.net_salary)}</td>
                         </tr>
                       ))}
                     </tbody>
                     {isLast && (
                       <tfoot>
                         <tr style={{ borderTop: '2px solid #e5e7eb', fontWeight: 'bold', background: '#f9fafb' }}>
-                          <td colSpan={3} style={{ padding: '6px 8px' }}>Total ({data.length})</td>
-                          <td style={{ padding: '6px 8px', textAlign: 'right' }}>{fmt(data.reduce((s: number, p: any) => s + Number(p.basic_salary), 0))}</td>
-                          <td style={{ padding: '6px 8px', textAlign: 'right', color: '#15803d' }}>{fmt(data.reduce((s: number, p: any) => s + Number(p.total_allowance), 0))}</td>
-                          <td style={{ padding: '6px 8px', textAlign: 'right', color: '#dc2626' }}>{fmt(data.reduce((s: number, p: any) => s + Number(p.total_deduction), 0))}</td>
-                          <td style={{ padding: '6px 8px', textAlign: 'right' }}>{fmt(data.reduce((s: number, p: any) => s + Number(p.net_salary), 0))}</td>
+                          <td colSpan={5} style={{ padding: '5px 4px', fontSize: '9px' }}>Total ({data.length})</td>
+                          {tdNum(data.reduce((s: number, p: any) => s + Number(p.basic_salary), 0))}
+                          <td colSpan={2} />
+                          {tdNum(data.reduce((s: number, p: any) => s + Number(p.overtime_pay), 0))}
+                          {tdNum(data.reduce((s: number, p: any) => s + Number(p.extra_allowance), 0))}
+                          {tdNum(data.reduce((s: number, p: any) => s + Number(p.total_allowance), 0), '#15803d')}
+                          {tdNum(data.reduce((s: number, p: any) => s + Number(p.advance_deduction), 0), '#dc2626')}
                           <td />
+                          {tdNum(data.reduce((s: number, p: any) => s + Number(p.late_fee), 0), '#dc2626')}
+                          <td />
+                          {tdNum(data.reduce((s: number, p: any) => s + Number(p.absent_pay), 0), '#dc2626')}
+                          <td style={{ padding: '4px', textAlign: 'right', fontSize: '9px' }}>{fmt(data.reduce((s: number, p: any) => s + Number(p.net_salary), 0))}</td>
                         </tr>
                       </tfoot>
                     )}

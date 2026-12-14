@@ -49,7 +49,7 @@ employeesRouter.get('/', async (req, res, next) => {
 
     const result = await query(
       `SELECT e.id, e.employee_code, e.full_name, e.photo, e.gender, e.mobile, e.email,
-              e.employee_type, e.employment_status, e.joining_date, e.work_email,
+              e.employee_type, e.employment_status, e.joining_date, e.work_email, e.project,
               e.basic_salary::float8, e.payment_method, e.linked_user_id,
               COALESCE(e.linked_user_id, u.id) AS effective_user_id,
               d.name AS department_name, des.title AS designation_title,
@@ -110,7 +110,7 @@ employeesRouter.post('/', async (req, res, next) => {
       emergency_contact_name, emergency_contact_number, emergency_contact_relation,
       employee_type, department_id, designation_id, reporting_manager_id,
       joining_date, confirmation_date, employment_status,
-      office_location, work_email, employee_category,
+      office_location, work_email, employee_category, project,
       basic_salary, salary_grade, payment_method,
       bank_name, bank_branch, account_number, routing_number,
       mobile_wallet_number, tax_id, linked_user_id,
@@ -128,14 +128,14 @@ employeesRouter.post('/', async (req, res, next) => {
          emergency_contact_name, emergency_contact_number, emergency_contact_relation,
          employee_type, department_id, designation_id, reporting_manager_id,
          joining_date, confirmation_date, employment_status,
-         office_location, work_email, employee_category,
+         office_location, work_email, employee_category, project,
          basic_salary, salary_grade, payment_method,
          bank_name, bank_branch, account_number, routing_number,
          mobile_wallet_number, tax_id, linked_user_id
        ) VALUES (
          $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,
          $16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,
-         $29,$30,$31,$32,$33,$34,$35
+         $29,$30,$31,$32,$33,$34,$35,$36
        ) RETURNING id, employee_code, full_name, employment_status`,
       [
         employee_code, full_name.trim(), photo || null, gender || null,
@@ -147,7 +147,7 @@ employeesRouter.post('/', async (req, res, next) => {
         reporting_manager_id || null,
         joining_date || null, confirmation_date || null,
         employment_status || 'Probation',
-        office_location || null, work_email || null, employee_category || null,
+        office_location || null, work_email || null, employee_category || null, project || null,
         Number(basic_salary || 0), salary_grade || null, payment_method || 'Bank',
         bank_name || null, bank_branch || null, account_number || null,
         routing_number || null, mobile_wallet_number || null,
@@ -171,7 +171,7 @@ employeesRouter.put('/:id', async (req, res, next) => {
       emergency_contact_name, emergency_contact_number, emergency_contact_relation,
       employee_type, department_id, designation_id, reporting_manager_id,
       joining_date, confirmation_date, employment_status,
-      office_location, work_email, employee_category,
+      office_location, work_email, employee_category, project,
       basic_salary, salary_grade, payment_method,
       bank_name, bank_branch, account_number, routing_number,
       mobile_wallet_number, tax_id, linked_user_id,
@@ -188,9 +188,9 @@ employeesRouter.put('/:id', async (req, res, next) => {
          office_location=$22, work_email=$23, employee_category=$24,
          basic_salary=$25, salary_grade=$26, payment_method=$27,
          bank_name=$28, bank_branch=$29, account_number=$30, routing_number=$31,
-         mobile_wallet_number=$32, tax_id=$33, linked_user_id=$34,
+         mobile_wallet_number=$32, tax_id=$33, linked_user_id=$34, project=$35,
          updated_at=CURRENT_TIMESTAMP
-       WHERE id=$35 AND NOT is_deleted
+       WHERE id=$36 AND NOT is_deleted
        RETURNING id, employee_code, full_name, employment_status`,
       [
         full_name, photo || null, gender || null, date_of_birth || null, blood_group || null,
@@ -205,7 +205,7 @@ employeesRouter.put('/:id', async (req, res, next) => {
         Number(basic_salary || 0), salary_grade || null, payment_method || 'Bank',
         bank_name || null, bank_branch || null, account_number || null,
         routing_number || null, mobile_wallet_number || null,
-        tax_id || null, linked_user_id || null,
+        tax_id || null, linked_user_id || null, project || null,
         id,
       ]
     );
