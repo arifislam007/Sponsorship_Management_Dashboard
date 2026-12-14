@@ -3,6 +3,23 @@ import { query } from '../db.js';
 
 export const payrollRouter = Router();
 
+// Looks up the employee's most recent payroll before the given month and
+// returns its outstanding due (Net Salary + any due it carried forward,
+// minus what was actually paid), clamped to zero.
+async function getCarryForwardDue(employeeId, payrollMonth) {
+  const r = await query(
+    `SELECT net_salary::float8, brought_forward_due::float8, paid_amount::float8
+     FROM hr_payrolls
+     WHERE employee_id=$1 AND payroll_month < $2
+     ORDER BY payroll_month DESC LIMIT 1`,
+    [employeeId, payrollMonth]
+  );
+  if (!r.rows.length) return 0;
+  const prev = r.rows[0];
+  const due = (prev.net_salary + prev.brought_forward_due) - prev.paid_amount;
+  return Math.max(due, 0);
+}
+
 // ── List Payrolls ─────────────────────────────────────────────────────────────
 
 payrollRouter.get('/', async (req, res, next) => {
@@ -32,7 +49,13 @@ payrollRouter.get('/', async (req, res, next) => {
       `SELECT p.*,
               p.basic_salary::float8, p.total_allowance::float8,
               p.total_deduction::float8, p.net_salary::float8,
-              e.full_name AS employee_name, e.employee_code,
+              p.working_days::float8, p.overtime_days::float8, p.overtime_pay::float8,
+              p.extra_allowance::float8, p.advance_deduction::float8,
+              p.late_days::float8, p.late_fee::float8, p.absent_days::float8, p.absent_pay::float8,
+              p.brought_forward_due::float8, p.paid_amount::float8,
+              (p.net_salary + p.brought_forward_due)::float8 AS total_payable,
+              GREATEST(p.net_salary + p.brought_forward_due - p.paid_amount, 0)::float8 AS due_amount,
+              e.full_name AS employee_name, e.employee_code, e.project,
               d.name AS department_name, des.title AS designation_title
        FROM hr_payrolls p
        JOIN hr_employees e ON e.id = p.employee_id
@@ -58,7 +81,13 @@ payrollRouter.get('/:id', async (req, res, next) => {
         `SELECT p.*,
                 p.basic_salary::float8, p.total_allowance::float8,
                 p.total_deduction::float8, p.net_salary::float8,
-                e.full_name AS employee_name, e.employee_code,
+                p.working_days::float8, p.overtime_days::float8, p.overtime_pay::float8,
+                p.extra_allowance::float8, p.advance_deduction::float8,
+                p.late_days::float8, p.late_fee::float8, p.absent_days::float8, p.absent_pay::float8,
+                p.brought_forward_due::float8, p.paid_amount::float8,
+                (p.net_salary + p.brought_forward_due)::float8 AS total_payable,
+                GREATEST(p.net_salary + p.brought_forward_due - p.paid_amount, 0)::float8 AS due_amount,
+                e.full_name AS employee_name, e.employee_code, e.project,
                 e.mobile, e.email, e.work_email, e.joining_date, e.payment_method AS emp_payment_method,
                 e.bank_name, e.account_number,
                 d.name AS department_name, des.title AS designation_title
@@ -87,6 +116,8 @@ payrollRouter.post('/', async (req, res, next) => {
     const {
       employee_id, payroll_month, items = [], notes,
       payment_method, payment_reference,
+      working_days, overtime_days, overtime_pay, extra_allowance,
+      advance_deduction, late_days, late_fee, absent_days, absent_pay,
     } = req.body;
 
     if (!employee_id || !payroll_month)
@@ -112,17 +143,32 @@ payrollRouter.post('/', async (req, res, next) => {
     const basicItem      = allItems.find(i => i.component_name === 'Basic Salary');
     const basicSalary    = basicItem ? Number(basicItem.amount) : emp.basic_salary;
     const totalAllowance = totalEarnings - basicSalary;
-    const netSalary      = totalEarnings - totalDeduction;
+    // Net = earnings (basic+allowance items) + overtime pay + extra allowance
+    // - item deductions - advance/late/absent deductions. Matches the
+    // reference Salary Sheet formula (e.g. Basic + OT Pay + Extra Allowance − Late Fee).
+    const otPay           = Number(overtime_pay) || 0;
+    const extraAllowance  = Number(extra_allowance) || 0;
+    const advanceDed      = Number(advance_deduction) || 0;
+    const lateFeeAmt      = Number(late_fee) || 0;
+    const absentPayAmt    = Number(absent_pay) || 0;
+    const netSalary = totalEarnings + otPay + extraAllowance - totalDeduction - advanceDed - lateFeeAmt - absentPayAmt;
+    const broughtForwardDue = await getCarryForwardDue(Number(employee_id), payroll_month);
 
     const payResult = await query(
       `INSERT INTO hr_payrolls
          (employee_id, payroll_month, basic_salary, total_allowance, total_deduction, net_salary,
+          working_days, overtime_days, overtime_pay, extra_allowance,
+          advance_deduction, late_days, late_fee, absent_days, absent_pay,
+          brought_forward_due,
           payment_method, payment_reference, notes, created_by_name)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
        RETURNING *`,
       [
         Number(employee_id), payroll_month,
         basicSalary, Math.max(totalAllowance, 0), totalDeduction, netSalary,
+        Number(working_days) || 0, Number(overtime_days) || 0, otPay, extraAllowance,
+        advanceDed, Number(late_days) || 0, lateFeeAmt, Number(absent_days) || 0, absentPayAmt,
+        broughtForwardDue,
         payment_method || null, payment_reference || null,
         notes || null, created_by_name,
       ]
@@ -192,7 +238,11 @@ payrollRouter.post('/bulk-generate', async (req, res, next) => {
 payrollRouter.put('/:id', async (req, res, next) => {
   try {
     const id = Number(req.params.id);
-    const { items = [], notes, payment_method, payment_reference } = req.body;
+    const {
+      items = [], notes, payment_method, payment_reference,
+      working_days, overtime_days, overtime_pay, extra_allowance,
+      advance_deduction, late_days, late_fee, absent_days, absent_pay,
+    } = req.body;
 
     const existing = await query(
       `SELECT payment_status FROM hr_payrolls WHERE id=$1`, [id]
@@ -206,7 +256,12 @@ payrollRouter.put('/:id', async (req, res, next) => {
     const basicItem      = items.find(i => i.component_name === 'Basic Salary');
     const basicSalary    = basicItem ? Number(basicItem.amount) : 0;
     const totalAllowance = totalEarnings - basicSalary;
-    const netSalary      = totalEarnings - totalDeduction;
+    const otPay           = Number(overtime_pay) || 0;
+    const extraAllowance  = Number(extra_allowance) || 0;
+    const advanceDed      = Number(advance_deduction) || 0;
+    const lateFeeAmt      = Number(late_fee) || 0;
+    const absentPayAmt    = Number(absent_pay) || 0;
+    const netSalary = totalEarnings + otPay + extraAllowance - totalDeduction - advanceDed - lateFeeAmt - absentPayAmt;
 
     await query(`DELETE FROM hr_payroll_items WHERE payroll_id=$1`, [id]);
     for (const item of items) {
@@ -220,9 +275,13 @@ payrollRouter.put('/:id', async (req, res, next) => {
     await query(
       `UPDATE hr_payrolls SET
          basic_salary=$1, total_allowance=$2, total_deduction=$3, net_salary=$4,
-         notes=$5, payment_method=$6, payment_reference=$7, updated_at=CURRENT_TIMESTAMP
-       WHERE id=$8`,
+         working_days=$5, overtime_days=$6, overtime_pay=$7, extra_allowance=$8,
+         advance_deduction=$9, late_days=$10, late_fee=$11, absent_days=$12, absent_pay=$13,
+         notes=$14, payment_method=$15, payment_reference=$16, updated_at=CURRENT_TIMESTAMP
+       WHERE id=$17`,
       [basicSalary, Math.max(totalAllowance, 0), totalDeduction, netSalary,
+       Number(working_days) || 0, Number(overtime_days) || 0, otPay, extraAllowance,
+       advanceDed, Number(late_days) || 0, lateFeeAmt, Number(absent_days) || 0, absentPayAmt,
        notes || null, payment_method || null, payment_reference || null, id]
     );
 
@@ -253,17 +312,30 @@ payrollRouter.post('/:id/approve', async (req, res, next) => {
 payrollRouter.post('/:id/pay', async (req, res, next) => {
   try {
     const id = Number(req.params.id);
-    const { payment_date, payment_method, payment_reference } = req.body;
+    const { payment_date, payment_method, payment_reference, paid_amount } = req.body;
+
+    const existing = await query(
+      `SELECT net_salary::float8, brought_forward_due::float8 FROM hr_payrolls
+       WHERE id=$1 AND payment_status='Approved'`,
+      [id]
+    );
+    if (!existing.rows.length) return res.status(400).json({ message: 'Payroll not in Approved status' });
+
+    const totalPayable = existing.rows[0].net_salary + existing.rows[0].brought_forward_due;
+    const paidAmt = paid_amount !== undefined && paid_amount !== null && paid_amount !== ''
+      ? Number(paid_amount)
+      : totalPayable;
 
     const r = await query(
       `UPDATE hr_payrolls SET
          payment_status='Paid',
-         payment_date=COALESCE($1::date, CURRENT_DATE),
-         payment_method=COALESCE($2, payment_method),
-         payment_reference=COALESCE($3, payment_reference),
+         paid_amount=$1,
+         payment_date=COALESCE($2::date, CURRENT_DATE),
+         payment_method=COALESCE($3, payment_method),
+         payment_reference=COALESCE($4, payment_reference),
          updated_at=CURRENT_TIMESTAMP
-       WHERE id=$4 AND payment_status='Approved' RETURNING id`,
-      [payment_date || null, payment_method || null, payment_reference || null, id]
+       WHERE id=$5 AND payment_status='Approved' RETURNING id`,
+      [paidAmt, payment_date || null, payment_method || null, payment_reference || null, id]
     );
     if (!r.rows.length) return res.status(400).json({ message: 'Payroll not in Approved status' });
     res.json({ message: 'Payroll marked as paid' });
@@ -338,12 +410,13 @@ payrollRouter.get('/:id/slip', async (req, res, next) => {
 
 payrollRouter.get('/reports/salary-register', async (req, res, next) => {
   try {
-    const { payroll_month, department_id } = req.query;
+    const { payroll_month, department_id, project } = req.query;
     const params = [];
     const clauses = [];
 
     if (payroll_month)   { params.push(payroll_month);          clauses.push(`p.payroll_month = $${params.length}`); }
     if (department_id)   { params.push(Number(department_id));  clauses.push(`e.department_id = $${params.length}`); }
+    if (project)          { params.push(project);                clauses.push(`e.project = $${params.length}`); }
 
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
 
@@ -351,7 +424,13 @@ payrollRouter.get('/reports/salary-register', async (req, res, next) => {
       `SELECT p.payroll_month, p.payment_status, p.payment_date,
               p.basic_salary::float8, p.total_allowance::float8,
               p.total_deduction::float8, p.net_salary::float8,
-              e.employee_code, e.full_name AS employee_name,
+              p.working_days::float8, p.overtime_days::float8, p.overtime_pay::float8,
+              p.extra_allowance::float8, p.advance_deduction::float8,
+              p.late_days::float8, p.late_fee::float8, p.absent_days::float8, p.absent_pay::float8,
+              p.brought_forward_due::float8, p.paid_amount::float8,
+              (p.net_salary + p.brought_forward_due)::float8 AS total_payable,
+              GREATEST(p.net_salary + p.brought_forward_due - p.paid_amount, 0)::float8 AS due_amount,
+              e.employee_code, e.full_name AS employee_name, e.project,
               d.name AS department_name, des.title AS designation_title
        FROM hr_payrolls p
        JOIN hr_employees e ON e.id = p.employee_id
